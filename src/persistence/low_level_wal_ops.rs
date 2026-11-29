@@ -10,7 +10,7 @@ pub enum SerializationError {
 const WAL_ENTRY_MAX_BYTES: usize = u16::MAX as usize;
 
 // The payload length must fit in the record's u16 length field.
-pub fn serialize_payload(entry: Entry<'_>) -> Result<(Vec<u8>, usize), SerializationError> {
+fn serialize_payload(entry: Entry<'_>) -> Result<Vec<u8>, SerializationError> {
     let (op, val) = match entry.op {
         WalOperation::INSERT => (1, entry.val.as_bytes()),
         WalOperation::DELETE => (2, &[][..]),
@@ -28,42 +28,189 @@ pub fn serialize_payload(entry: Entry<'_>) -> Result<(Vec<u8>, usize), Serializa
     serialized_payload.extend_from_slice(&(key.len() as u16).to_le_bytes());
     serialized_payload.extend_from_slice(key);
     serialized_payload.extend_from_slice(val);
-    Ok((serialized_payload, payload_len))
+    Ok(serialized_payload)
 }
 
-pub fn prepare_record(entry: Entry<'_>) -> Result<(Vec<u8>, usize), SerializationError> {
-    let (payload, payload_len) = serialize_payload(entry)?;
+pub fn prepare_record(entry: Entry<'_>) -> Result<Vec<u8>, SerializationError> {
+    let payload = serialize_payload(entry)?;
     // 2 bytes for payload length and 4 bytes for checksum
-    let mut record = Vec::with_capacity(2 + payload_len + 4);
-    record.extend_from_slice(&(payload_len as u16).to_le_bytes());
+    let mut record = Vec::with_capacity(2 + payload.len() + 4);
+    record.extend_from_slice(&(payload.len() as u16).to_le_bytes());
     record.extend_from_slice(&payload);
     let checksum = crc32fast::hash(&record);
     record.extend_from_slice(&checksum.to_le_bytes());
-    let record_len = record.len();
-    Ok((record, record_len))
+    Ok(record)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn record_contains_length_payload_and_crc_in_wire_order() {
-        let entry = Entry::new(WalOperation::INSERT, "k", "v");
-        let (record, len) = prepare_record(entry).unwrap();
+    // --- serialize_payload tests ---
 
-        assert_eq!(record, [5, 0, 1, 1, 0, b'k', b'v', 0x69, 0xd8, 0xe7, 0x75]);
-        assert_eq!(len, record.len());
+    #[test]
+    fn serialize_payload_small_insert() {
+        let entry = Entry::new(WalOperation::INSERT, "k", "v");
+        let payload = serialize_payload(entry).unwrap();
+
+        assert_eq!(payload, [1, 1, 0, b'k', b'v']);
     }
 
     #[test]
-    fn record_length_accepts_maximum_payload_and_rejects_larger_payload() {
+    fn serialize_payload_max_length() {
+        let key = "k".repeat(100);
+        let value = "v".repeat(WAL_ENTRY_MAX_BYTES - 3 - key.len());
+        let payload = serialize_payload(Entry::new(WalOperation::INSERT, &key, &value)).unwrap();
+
+        assert_eq!(payload.len(), WAL_ENTRY_MAX_BYTES);
+        assert_eq!(payload[0], 1);
+        assert_eq!(&payload[1..3], &(key.len() as u16).to_le_bytes());
+        assert_eq!(&payload[3..3 + key.len()], key.as_bytes());
+        assert_eq!(&payload[3 + key.len()..], value.as_bytes());
+    }
+
+    #[test]
+    fn serialize_payload_rejects_oversized_record() {
         let value = "v".repeat(WAL_ENTRY_MAX_BYTES - 3);
-        let (record, _) = prepare_record(Entry::new(WalOperation::INSERT, "", &value)).unwrap();
+        // 1 byte over the u16::MAX payload limit
+        assert!(matches!(
+            serialize_payload(Entry::new(WalOperation::INSERT, "k", &value)),
+            Err(SerializationError::PayloadTooLong)
+        ));
+
+        // Key alone exceeding the limit
+        let huge_key = "k".repeat(WAL_ENTRY_MAX_BYTES - 2);
+        assert!(matches!(
+            serialize_payload(Entry::new(WalOperation::DELETE, &huge_key, "")),
+            Err(SerializationError::PayloadTooLong)
+        ));
+    }
+
+    #[test]
+    fn serialize_payload_update_and_delete_ops() {
+        let update_payload =
+            serialize_payload(Entry::new(WalOperation::UPDATE, "key", "val")).unwrap();
+        assert_eq!(update_payload, [3, 3, 0, b'k', b'e', b'y', b'v', b'a', b'l']);
+
+        // DELETE should omit the value even if a non-empty val is passed in Entry
+        let delete_payload =
+            serialize_payload(Entry::new(WalOperation::DELETE, "key", "ignored")).unwrap();
+        assert_eq!(delete_payload, [2, 3, 0, b'k', b'e', b'y']);
+    }
+
+    #[test]
+    fn serialize_payload_empty_key_and_value() {
+        let payload = serialize_payload(Entry::new(WalOperation::INSERT, "", "")).unwrap();
+        assert_eq!(payload, [1, 0, 0]);
+    }
+
+    #[test]
+    fn serialize_payload_utf8_and_little_endian_key_length() {
+        // Multi-byte UTF-8: "🔑" is 4 bytes, "é" is 2 bytes
+        let utf8_payload =
+            serialize_payload(Entry::new(WalOperation::INSERT, "🔑", "é")).unwrap();
+        assert_eq!(utf8_payload.len(), 3 + 4 + 2);
+        assert_eq!(&utf8_payload[1..3], &[4, 0]);
+        assert_eq!(&utf8_payload[3..7], "🔑".as_bytes());
+        assert_eq!(&utf8_payload[7..], "é".as_bytes());
+
+        // Key length > 255 to verify little-endian encoding (0x0102 -> [0x02, 0x01])
+        let key = "a".repeat(0x0102);
+        let le_payload =
+            serialize_payload(Entry::new(WalOperation::INSERT, &key, "")).unwrap();
+        assert_eq!(le_payload.len(), 3 + 0x0102);
+        assert_eq!(&le_payload[1..3], &[0x02, 0x01]);
+    }
+
+    // --- prepare_record tests ---
+
+    #[test]
+    fn record_contains_length_payload_and_crc_in_wire_order() {
+        let entry = Entry::new(WalOperation::INSERT, "k", "v");
+        let record = prepare_record(entry).unwrap();
+
+        assert_eq!(record, [5, 0, 1, 1, 0, b'k', b'v', 0x69, 0xd8, 0xe7, 0x75]);
+    }
+
+    #[test]
+    fn prepare_record_max_length() {
+        let key = "k".repeat(100);
+        let value = "v".repeat(WAL_ENTRY_MAX_BYTES - 3 - key.len());
+        let expected_payload =
+            serialize_payload(Entry::new(WalOperation::INSERT, &key, &value)).unwrap();
+        let record =
+            prepare_record(Entry::new(WalOperation::INSERT, &key, &value)).unwrap();
+
+        assert_eq!(record.len(), 2 + WAL_ENTRY_MAX_BYTES + 4);
         assert_eq!(&record[..2], &[0xff, 0xff]);
+        assert_eq!(&record[2..2 + expected_payload.len()], expected_payload.as_slice());
+
+        let expected_crc = crc32fast::hash(&record[..record.len() - 4]).to_le_bytes();
+        assert_eq!(&record[record.len() - 4..], &expected_crc);
+    }
+
+    #[test]
+    fn prepare_record_rejects_oversized_record() {
+        let value = "v".repeat(WAL_ENTRY_MAX_BYTES - 3);
         assert!(matches!(
             prepare_record(Entry::new(WalOperation::INSERT, "k", &value)),
             Err(SerializationError::PayloadTooLong)
         ));
+    }
+
+    #[test]
+    fn prepare_record_update_and_delete_ops() {
+        for (op, key, val, expected_payload) in [
+            (
+                WalOperation::UPDATE,
+                "k",
+                "v",
+                vec![3, 1, 0, b'k', b'v'],
+            ),
+            (
+                WalOperation::DELETE,
+                "k",
+                "ignored",
+                vec![2, 1, 0, b'k'],
+            ),
+        ] {
+            let record = prepare_record(Entry::new(op, key, val)).unwrap();
+            let payload_len = expected_payload.len();
+
+            assert_eq!(record.len(), 2 + payload_len + 4);
+            assert_eq!(&record[..2], &(payload_len as u16).to_le_bytes());
+            assert_eq!(&record[2..2 + payload_len], expected_payload.as_slice());
+
+            let expected_crc = crc32fast::hash(&record[..2 + payload_len]).to_le_bytes();
+            assert_eq!(&record[2 + payload_len..], &expected_crc);
+        }
+    }
+
+    #[test]
+    fn prepare_record_empty_key_and_value() {
+        let record = prepare_record(Entry::new(WalOperation::INSERT, "", "")).unwrap();
+
+        assert_eq!(record.len(), 9);
+        assert_eq!(&record[..2], &[3, 0]);
+        assert_eq!(&record[2..5], &[1, 0, 0]);
+        let expected_crc = crc32fast::hash(&record[..5]).to_le_bytes();
+        assert_eq!(&record[5..], &expected_crc);
+    }
+
+    #[test]
+    fn prepare_record_little_endian_payload_length_and_utf8() {
+        // Choose lengths so total payload_len = 3 + 4 + 251 = 258 (0x0102 -> [0x02, 0x01])
+        let key = "🔑"; // 4 bytes
+        let value = "v".repeat(251);
+        let record = prepare_record(Entry::new(WalOperation::INSERT, key, &value)).unwrap();
+
+        assert_eq!(record.len(), 2 + 0x0102 + 4);
+        assert_eq!(&record[..2], &[0x02, 0x01]);
+        assert_eq!(&record[2..5], &[1, 4, 0]);
+        assert_eq!(&record[5..9], key.as_bytes());
+        assert_eq!(&record[9..2 + 0x0102], value.as_bytes());
+
+        let expected_crc = crc32fast::hash(&record[..2 + 0x0102]).to_le_bytes();
+        assert_eq!(&record[2 + 0x0102..], &expected_crc);
     }
 }

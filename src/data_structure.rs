@@ -17,8 +17,7 @@ pub enum KeyValStoreError {
 
     #[error("Write to file failed for some reason")]
     Io(#[from] std::io::Error),
-
-
+    
 }
 
 impl KeyValStore {
