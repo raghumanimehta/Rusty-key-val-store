@@ -1,8 +1,8 @@
 # Binary WAL format
 
-The write-ahead log (WAL) stores a sequence of records, one per mutation. Replay reads them in order to rebuild the in-memory map.
+The write-ahead log (WAL) stores a sequence of frames, one per mutation. Replay reads them in order to rebuild the in-memory map.
 
-## Record layout
+## Frame layout
 
 Byte ranges are zero-based and exclude the right endpoint. `N` is the payload length in bytes.
 
@@ -29,10 +29,10 @@ The reader checks that the payload contains at least three bytes and that `X` is
 
 ## Writing and recovery
 
-Validate the mutation, append the record, and call `sync_data()` before changing the map or reporting success. If the append or sync fails, stop accepting writes until the WAL has been checked.
+Validate the mutation, append the frame, and call `sync_data()` before changing the map or reporting success. If the append or sync fails, stop accepting writes until the WAL has been checked.
 
-On startup, verify each complete record and apply it directly to the map in log order before accepting new writes. If the file ends between records, replay is complete. If the file ends partway through a record, discard that incomplete tail by truncating to the end of the last verified record before allowing another append. A complete record with a bad checksum or invalid payload stops recovery with an error.
+On startup, verify each complete frame and apply it directly to the map in log order before accepting new writes. If the file ends between frames, replay is complete. If the file ends partway through a frame, discard that incomplete tail by truncating to the end of the last verified frame before allowing another append. A complete frame with a bad checksum or invalid payload stops recovery with an error.
 
-The checksum detects corruption. Recovery rebuilds the map from surviving records. Any operation whose bytes were lost is unrecoverable from the WAL.
+The checksum detects corruption. Recovery rebuilds the map from surviving frames. Any operation whose bytes were lost is unrecoverable from the WAL.
 
-Use a separate file for the binary WAL so existing text records in `WAL.txt` are never mixed with binary records.
+Use a separate file for the binary WAL so existing text entries in `WAL.txt` are never mixed with binary frames.

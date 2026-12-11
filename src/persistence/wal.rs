@@ -67,5 +67,4 @@ pub fn write_entry_to_wal(entry: Entry<'_>) -> Result<(), Error> {
     writeln!(file, "{op_string}, KEY:= {key}, VAL:= {val}")?;
     file.sync_data()?; // immediately write to file
     Ok(())
-
 }
