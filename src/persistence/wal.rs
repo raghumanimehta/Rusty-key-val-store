@@ -10,61 +10,34 @@ DELETE {key} {value}
 The WAL assumes that the operations have been validated by the caller. E.g. DELETE {key} {value} assumes
 that the {key} exists in the database
  */
-use std::arch::aarch64::__crc32b;
-use std::path::Path;
 use std::fs::OpenOptions;
-use std::io::{Error, Write};
-use thiserror::Error;
+pub(crate) use crate::persistence::low_level_wal_ops::{write_entry_low_level, WalWriteError};
 
-const WAL_PATH_STR: &str = "../WAL.txt";
+const WAL_PATH_STR: &str = "wal.bin";
 
-pub struct Entry<'a> {
-    pub(crate) op: WalOperation,
-    pub(crate) key: &'a str,
-    pub(crate) val: &'a str
+#[derive(Debug, PartialEq, Eq)]
+pub enum Entry<'a> {
+    Insert { key: &'a str, val: &'a str },
+    Update { key: &'a str, val: &'a str },
+    Delete { key: &'a str },
 }
 
-impl<'a> Entry<'a> {
-    pub fn new(op: WalOperation, key: &'a str, val: &'a str) -> Self {
-        Self { op, key, val }
-    }
-}
+// #[derive(Error, Debug)]
 
-pub enum WalOperation {
-    INSERT,
-    UPDATE,
-    DELETE
-}
-
-impl WalOperation {
-    fn to_string(&self) -> &str {
-        match self {
-            WalOperation::INSERT => "INSERT",
-            WalOperation::UPDATE => "UPDATE",
-            WalOperation::DELETE => "DELETE"
-        }
-    }
-}
-
-#[derive(Error, Debug)]
-
-enum FileOpError {
-    #[error("the file at {path} couldn't be opened")]
-     FileOpenError{ path: String },
-
-    #[error("the file at {path} couldn't be written")]
-    FileWriteError { path: String }
-}
-
-pub fn write_entry_to_wal(entry: Entry<'_>) -> Result<(), Error> {
+// enum FileOpError {
+//     #[error("the file at {path} couldn't be opened")]
+//      FileOpenError{ path: String },
+// 
+//     #[error("the file at {path} couldn't be written")]
+//     FileWriteError { path: String }
+// }
+// 
+pub fn write_entry_to_wal(entry: Entry<'_>) -> Result<(), WalWriteError> {
     let mut file = OpenOptions::new()
         .append(true)
         .create(true)
         .open(WAL_PATH_STR)?;
 
-    let Entry { op, key, val } = entry;
-    let op_string = op.to_string();
-    writeln!(file, "{op_string}, KEY:= {key}, VAL:= {val}")?;
-    file.sync_data()?; // immediately write to file
+    write_entry_low_level(entry, &mut file)?;
     Ok(())
 }

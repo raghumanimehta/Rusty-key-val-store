@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use thiserror::Error;
-use crate::persistence::wal::{write_entry_to_wal, Entry, WalOperation};
+use crate::persistence::wal::{write_entry_to_wal, Entry};
 
 pub struct KeyValStore {
     store: HashMap<String, String>
@@ -16,8 +16,7 @@ pub enum KeyValStoreError {
     KeyNotFoundError { key: String },
 
     #[error("Write to file failed for some reason")]
-    Io(#[from] std::io::Error),
-    
+    WalWriteError(#[from] crate::persistence::wal::WalWriteError),
 }
 
 impl KeyValStore {
@@ -29,7 +28,7 @@ impl KeyValStore {
         if let Some(_stored_key) = self.store.get(&key) {
             Err(KeyValStoreError::KeyAlreadyInStore { key })
         } else {
-            let entry = Entry::new(WalOperation::INSERT, &key, &val);
+            let entry = Entry::Insert { key: &key, val: &val };
             write_entry_to_wal(entry)?;
             self.store.insert(key, val);
             Ok(())
@@ -44,7 +43,10 @@ impl KeyValStore {
         }
     }
     pub fn delete(&mut self, key: String) -> Result<(), KeyValStoreError> {
-        if let Some(_removed_val) = self.store.remove(&key) {
+        if self.store.contains_key(&key) {
+            let entry = Entry::Delete { key: &key };
+            write_entry_to_wal(entry)?;
+            self.store.remove(&key);
             Ok(())
         } else {
             Err(KeyValStoreError::KeyNotFoundError { key })
@@ -63,7 +65,11 @@ impl KeyValStore {
     pub fn update(&mut self, key: String, new_val: String) -> Result<String, KeyValStoreError>
     {
         match self.store.get_mut(&key) {
-            Some(val) => Ok(std::mem::replace(val, new_val)),
+            Some(val) => {
+                let entry = Entry::Update { key: &key, val: &new_val };
+                write_entry_to_wal(entry)?;
+                Ok(std::mem::replace(val, new_val))
+            },
             None => Err(KeyValStoreError::KeyNotFoundError { key }),
         }
     }
